@@ -50,7 +50,8 @@ The cleaned CSV contains the 17 WMP data columns plus three QC columns:
 | ActivityDepthHeightMeasure_Unit | Sampling depth unit |
 | ProjectName | Monitoring project |
 | MonitoringLocationIdentifier | EPA site ID |
-| LatitudeMeasure / LongitudeMeasure | Site coordinates (corrected where flagged) |
+| LatitudeMeasure / LongitudeMeasure | Site coordinates (corrected where flagged) | 
+| County | Sample location County |
 | FalseLatitude / FalseLongitude | *(QC)* Original values for corrected records |
 | SampleCollectionMethod | Field collection method |
 | Category | WMP parameter category (8 categories) |

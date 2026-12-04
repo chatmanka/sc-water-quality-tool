@@ -40,6 +40,8 @@
 # Deployment: shinyapps.io (https://3ufznw-kate-chatman.shinyapps.io/sc-water-quality-tool/)
 #
 # Change log:
+#   Dec 2026 — Clarified export choices; mapping-ready export excludes missing
+#              and implausible coordinates; QA/QC reports are mutually exclusive.
 #   Dec 2026 — County assignment; disk-backed selective CSV parsing;
 #              quarterly cleaning; cached county geometry; fail on incomplete pulls.
 #   Jul 2026 — Added post-correction South Carolina bounding-box check
@@ -745,9 +747,8 @@ ui <- fluidPage(
         div(class = "section-label", "📤 Export"),
         uiOutput("export_ui"),
         p(class = "info-note",
-          "Output includes 23 columns: WMP fields, county and county FIPS, ",
-          "lat/lon, collection method, category, characteristic, result value/unit, ",
-          "comments, and analytical method.")
+          "Standard dataset exports contain 23 fields, including water quality ",
+          "measurements, monitoring locations, county assignments, and coordinate quality-control information.")
       ),
 
       # Card 4: link back to the original EPA Water Quality Portal.
@@ -796,6 +797,7 @@ server <- function(input, output, session) {
 
   # App state, held in reactive values so every output below updates
   # automatically whenever they change:
+  export_dates <- reactiveVal(NULL)
   cleaned_data <- reactiveVal(NULL)   # the cleaned data frame (NULL until a run completes)
   status_msg   <- reactiveVal("Ready — select a date range and click Download.")  # status box text
   prog_val     <- reactiveVal(0)      # progress bar percentage (0–100)
@@ -842,11 +844,10 @@ server <- function(input, output, session) {
     n <- sum(df$flag_negLat != "", na.rm = TRUE)   # count of flagged records
     if (n > 0) div(class = "warn-box",
       paste0("⚠ ", n, " record(s) had flipped coordinates (lat/lon swapped). ",
-             "These have been automatically corrected in LatitudeMeasure and LongitudeMeasure. ",
+             "A coordinate swap has been attempted in LatitudeMeasure and LongitudeMeasure. ",
              "Original wrong values are preserved in FalseLatitude and FalseLongitude columns. ",
-             "Download the flag report and email to WQX@epa.gov to report the error. ",
-             "(A small number of these may still be flagged below as unresolved — ",
-             "exclude those from the EPA report until reviewed.)"))
+             "The corrected coordinate report includes only swaps passing the geographic plausibility check. ",
+             "Review reports before contacting WQX@epa.gov."))
   })
 
   # ── Out-of-range coordinate warning (right panel, under the swap warning) ──
@@ -867,135 +868,90 @@ server <- function(input, output, session) {
              "unresolved coordinate report below to investigate."))
   })
 
-  # ── Export panel (left column, card 3) ──
-  # Rendered server-side so buttons appear only when there is data to
-  # export. The orange flag-report button renders only if flagged
-  # coordinate records exist in this run.
+  # ── Export panel and shared quality-control masks ──
+  # Keep export counts and actual exported rows consistent.
+  mapping_ready <- function(df) {
+    if (!all(c("LatitudeMeasure", "LongitudeMeasure") %in% names(df)))
+      return(rep(FALSE, nrow(df)))
+    lat <- df$LatitudeMeasure
+    lon <- df$LongitudeMeasure
+    ok <- is.finite(lat) & is.finite(lon) &
+      lat >= SC_LAT_MIN & lat <= SC_LAT_MAX &
+      lon >= SC_LON_MIN & lon <= SC_LON_MAX
+    if ("flag_coordOutOfRange" %in% names(df))
+      ok <- ok & (is.na(df$flag_coordOutOfRange) | df$flag_coordOutOfRange == "")
+    ok
+  }
+
+  corrected_mask <- function(df) {
+    if (!"flag_negLat" %in% names(df)) return(rep(FALSE, nrow(df)))
+    !is.na(df$flag_negLat) & df$flag_negLat != "" & mapping_ready(df)
+  }
+
+  # Missing or implausible coordinates require review, even if not flagged
+  # by the original bounding-box check.
+  unresolved_mask <- function(df) !mapping_ready(df)
+
   output$export_ui <- renderUI({
     df <- cleaned_data()
-    if (is.null(df)) return(
-      p(style="color:#aaa;font-style:italic;font-size:0.88em;",
-        "Download data first to enable export."))
-    
-    n_flags <- if ("flag_negLat" %in% names(df)) 
-      sum(df$flag_negLat != "", na.rm = TRUE) else 0
-    n_range_flags <- if ("flag_coordOutOfRange" %in% names(df))
-      sum(df$flag_coordOutOfRange != "", na.rm = TRUE) else 0
-    
+    if (is.null(df)) return(p(class = "info-note", "Download data first to enable export."))
+    n_map <- sum(mapping_ready(df))
+    n_corrected <- sum(corrected_mask(df))
+    n_unresolved <- sum(unresolved_mask(df))
+    count_label <- function(label, n) paste0(label, " (", format(n, big.mark = ","), " records)")
+    button_style <- "width:100%; white-space:normal; margin-bottom:6px;"
     tagList(
-      # PRIMARY EXPORT (redesigned Jul 2026): the complete cleaned table.
-      downloadButton("download_csv", "🌊 Download Cleaned CSV",
-                     class = "btn btn-download-primary", style = "margin-bottom:6px;"),
-      p(class = "info-note", style = "margin-top:0; margin-bottom:14px;",
-        "The complete cleaned table: 17 WMP data columns, two county fields and four QC columns ",
-        "(FalseLatitude, FalseLongitude, and the coordinate flags). Corrected ",
-        "coordinates are already applied. Includes every record retrieved, ",
-        "including any still flagged as unresolved below."),
-
-      # SECOND EXPORT (added Jul 2026): identical format with the unresolved-
-      # coordinate records removed. Shown only when such records exist -
-      # otherwise the two files are identical and the choice is meaningless.
-      if (n_range_flags > 0) tagList(
-        downloadButton("download_clear",
-                       paste0("Download Verified Locations Only (",
-                              format(nrow(df) - n_range_flags, big.mark = ","),
-                              " records)"),
-                       class = "btn btn-success btn-export",
-                       style = "width:100%; margin-bottom:6px;"),
-        p(class = "info-note", style = "margin-top:0; margin-bottom:14px;",
-          "The same cleaned table with the unresolved-coordinate records ",
-          "removed, so every point maps to a verified South Carolina location. ",
-          "Use this for analysis, mapping, and workshops.")
-      ),
-      if (n_flags > 0) tagList(
-        downloadButton("download_flags", 
-                       paste0("⚠ Download Coordinate Flag Report (", format(n_flags, big.mark=","), " records)"),
-                       class = "btn btn-warning btn-export", 
-                       style = "width:100%; background:#e67e22 !important; border-color:#d35400 !important; margin-bottom:10px;"),
-        p(class = "info-note", style = "margin-top:6px;",
-          "Send this file to ", tags$a("WQX@epa.gov", href="mailto:WQX@epa.gov"),
-          " to report suspected coordinate errors in the EPA database. ",
-          "Exclude any records that also appear in the unresolved report below.")
-      ),
-      # NEW (Jul 2026): separate button for records that failed the
-      # post-correction SC bounds check — kept visually distinct (red) from
-      # the orange "ready to report" flag button so the two are never
-      # confused with each other
-      if (n_range_flags > 0) tagList(
-        downloadButton("download_range_flags",
-                       paste0("🛑 Download Unresolved Coordinate Report (", format(n_range_flags, big.mark=","), " records)"),
-                       class = "btn btn-danger btn-export",
-                       style = "width:100%; background:#c0392b !important; border-color:#962d22 !important;"),
-        p(class = "info-note", style = "margin-top:6px;",
-          "These records could not be resolved by a simple lat/lon swap. ",
-          "Review the source data before including them in any EPA report.")
+      downloadButton("download_clear", count_label("Download Mapping-Ready CSV", n_map),
+                     class = "btn btn-download-primary", style = button_style),
+      p(class = "info-note", "Recommended for ArcGIS and spatial analysis. Includes cleaned data, corrected coordinates and county fields. Excludes missing or geographically implausible coordinates. County assignments may be blank for unmatched locations."),
+      downloadButton("download_csv", count_label("Download Complete Dataset (CSV)", nrow(df)),
+                     class = "btn btn-secondary", style = paste0(button_style, "background:#64748b; color:white; border-color:#64748b;")),
+      p(class = "info-note", "Includes all retained water quality observations, including unresolved coordinate errors. Intended for archival storage, comprehensive analysis and quality control."),
+      if (n_map == nrow(df)) p(class = "info-note", "Both dataset downloads contain the same records for this date range."),
+      if (n_corrected > 0 || n_unresolved > 0) tagList(
+        tags$hr(), div(class = "section-label", "Coordinate Quality Control"),
+        if (n_corrected > 0) tagList(
+          downloadButton("download_flags", count_label("Download Corrected Coordinate Report", n_corrected),
+                         class = "btn btn-warning", style = paste0(button_style, "background:#e67e22 !important; border-color:#d35400 !important; color:white;")),
+          p(class = "info-note", "Records with automatically swapped coordinates that pass the geographic plausibility check. Original coordinates are preserved. Review before reporting suspected errors to ", tags$a("WQX@epa.gov", href="mailto:WQX@epa.gov"), ".")
+        ),
+        if (n_unresolved > 0) tagList(
+          downloadButton("download_range_flags", count_label("Download Unresolved Coordinate Report", n_unresolved),
+                         class = "btn btn-danger", style = paste0(button_style, "background:#c0392b !important; border-color:#962d22 !important;")),
+          p(class = "info-note", "Records with missing or geographically implausible coordinates. Review source data before reporting to EPA.")
+        )
       )
     )
   })
 
-  # ── Download handler: the full cleaned CSV ──
-  # Filename encodes the selected years, e.g.
-  # SC_WaterQuality_2000_to_2026_cleaned.csv; na = "" writes blank cells
-  # instead of the literal text "NA" (friendlier for Excel and ArcGIS)
+  # ── Download handlers ──
+  export_filename <- function(suffix) {
+    paste0("SC_WaterQuality_", format(export_dates()$start, "%Y"), "_to_",
+           format(export_dates()$end, "%Y"), "_", suffix, ".csv")
+  }
   output$download_csv <- downloadHandler(
-    filename = function() {
-      paste0("SC_WaterQuality_",
-             format(input$start_date, "%Y"), "_to_",
-             format(input$end_date,   "%Y"), "_cleaned.csv")
-    },
+    filename = function() export_filename("complete"),
     content = function(file) write_csv(cleaned_data(), file, na = "")
   )
-
-  # -- Download handler: verified-locations-only CSV --
-  # ADDED Jul 2026. The cleaned table minus any record that failed the
-  # post-correction SC bounds check (section [5f]). Identical columns to the
-  # full export; the only difference is which rows are present.
   output$download_clear <- downloadHandler(
-    filename = function() {
-      paste0("SC_WaterQuality_",
-             format(input$start_date, "%Y"), "_to_",
-             format(input$end_date,   "%Y"), "_verified_locations.csv")
-    },
+    filename = function() export_filename("mapping_ready"),
     content = function(file) {
       df <- cleaned_data()
-      if ("flag_coordOutOfRange" %in% names(df))
-        df <- df[is.na(df$flag_coordOutOfRange) | df$flag_coordOutOfRange == "", , drop = FALSE]
-      write_csv(df, file, na = "")
+      write_csv(df[mapping_ready(df), , drop = FALSE], file, na = "")
     }
   )
-
-  # ── Download handler: coordinate flag report ──
-  # Subsets to only the flagged records (with FalseLatitude/FalseLongitude
-  # preserved), producing the file to email to WQX@epa.gov
   output$download_flags <- downloadHandler(
-    filename = function() {
-      paste0("SC_WaterQuality_negLat_flags_",
-             format(input$start_date, "%Y"), "_to_",
-             format(input$end_date,   "%Y"), ".csv")
-    },
+    filename = function() export_filename("corrected_coordinates"),
     content = function(file) {
       df <- cleaned_data()
-      flags <- df[!is.na(df$flag_negLat) & df$flag_negLat != "", , drop = FALSE]
-      write_csv(flags, file, na = "")
+      write_csv(df[corrected_mask(df), , drop = FALSE], file, na = "")
     }
   )
-
-  # ── Download handler: unresolved coordinate report ──
-  # ADDED Jul 2026. Subsets to records that failed the post-correction SC
-  # bounds check (section [5f]) — these are NOT safe to include in the
-  # WQX@epa.gov report as "corrected," since the swap did not produce a
-  # plausible location. Kept as a fully separate file/button from
-  # download_flags so the two are never accidentally combined.
   output$download_range_flags <- downloadHandler(
-    filename = function() {
-      paste0("SC_WaterQuality_coordOutOfRange_",
-             format(input$start_date, "%Y"), "_to_",
-             format(input$end_date,   "%Y"), ".csv")
-    },
+    filename = function() export_filename("unresolved_coordinates"),
     content = function(file) {
       df <- cleaned_data()
-      range_flags <- df[!is.na(df$flag_coordOutOfRange) & df$flag_coordOutOfRange != "", , drop = FALSE]
-      write_csv(range_flags, file, na = "")
+      write_csv(df[unresolved_mask(df), , drop = FALSE], file, na = "")
     }
   )
 
@@ -1009,9 +965,9 @@ server <- function(input, output, session) {
     preview <- head(df, 200)
     # Hide the flag columns from the preview when no previewed rows are
     # flagged — reduces visual noise (the columns are always in the CSV)
-    if ("flag_negLat" %in% names(preview) && all(preview$flag_negLat == ""))
+    if ("flag_negLat" %in% names(preview) && all(is.na(preview$flag_negLat) | preview$flag_negLat == ""))
       preview <- preview[, names(preview) != "flag_negLat", drop = FALSE]
-    if ("flag_coordOutOfRange" %in% names(preview) && all(preview$flag_coordOutOfRange == ""))
+    if ("flag_coordOutOfRange" %in% names(preview) && all(is.na(preview$flag_coordOutOfRange) | preview$flag_coordOutOfRange == ""))
       preview <- preview[, names(preview) != "flag_coordOutOfRange", drop = FALSE]
     DT::datatable(preview,
       options = list(scrollX=TRUE, pageLength=10, dom="tp",
@@ -1033,6 +989,7 @@ server <- function(input, output, session) {
       return()
     }
 
+    export_dates(list(start = input$start_date, end = input$end_date))
     cleaned_data(NULL)   # clear any previous run's results from the UI
     prog_val(2)          # nudge the progress bar so the user sees it start
 

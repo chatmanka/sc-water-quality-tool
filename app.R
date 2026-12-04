@@ -40,6 +40,8 @@
 # Deployment: shinyapps.io (https://3ufznw-kate-chatman.shinyapps.io/sc-water-quality-tool/)
 #
 # Change log:
+#   Dec 2026 — County assignment; disk-backed selective CSV parsing;
+#              quarterly cleaning; cached county geometry; fail on incomplete pulls.
 #   Jul 2026 — Added post-correction South Carolina bounding-box check
 #              (flag_coordOutOfRange) after a 2024 test run found 4 sites
 #              where a negative-latitude swap did not produce a valid SC
@@ -267,35 +269,29 @@ download_wqp_chunk <- function(start_date, end_date) {
     providers    = "STORET"
   )
 
-  # Make the HTTP request. timeout(600) allows up to 10 minutes — busy years
-  # (100k+ rows) can be slow on EPA's side. tryCatch converts a low-level
-  # network failure into a readable error message for the status box.
-  resp <- tryCatch(
-    GET(base_url, query = params, timeout(600)),
-    error = function(e) stop(paste("Network error:", conditionMessage(e)))
-  )
-
-  # Non-200 HTTP status (e.g., 500 from EPA) → stop with the code visible
+  # Stream the HTTP response to disk instead of retaining a raw CSV string.
+  tmp <- tempfile(fileext = ".csv")
+  on.exit(unlink(tmp), add = TRUE)
+  resp <- GET(base_url, query = params, timeout(600),
+              httr::write_disk(tmp, overwrite = TRUE))
   if (http_error(resp)) stop(paste("EPA portal error:", status_code(resp)))
+  if (file.info(tmp)$size == 0) return(NULL)
 
-  # Extract the response body as text (a CSV string)
-  raw_text <- content(resp, as = "text", encoding = "UTF-8")
-  # A body under 100 characters is just a header row / empty response —
-  # treat as "no data for this year" rather than an error
-  if (nchar(raw_text) < 100) return(NULL)
-
-  # Parse the CSV. Every column is read as character on purpose:
-  # read_csv guesses types per chunk, and a column that looks numeric in one
-  # year but has text in another would make bind_rows() fail when chunks are
-  # combined. Reading everything as text keeps all years type-consistent; we know
-  # what type everything is and so we are less likely to have errors,
-  # numeric conversion happens later, only where needed (i.e. coordinates).
-  # name_repair = "unique" guards against duplicate raw column names.
-  tryCatch(
-    read_csv(I(raw_text), col_types = cols(.default = col_character()),
-             show_col_types = FALSE, name_repair = "unique"),
-    error = function(e) NULL   # unparseable response → treat as empty year
-  )
+  # Materialize only required fields; keep them as character across chunks.
+  header <- names(read_csv(tmp, n_max = 0, show_col_types = FALSE,
+                           name_repair = "unique"))
+  required <- c("Location_Identifier", "Result_Characteristic", "Activity_StartDate")
+  if (!all(required %in% header)) stop("EPA result schema missing required fields.")
+  keep <- intersect(names(col_map_results), header)
+  spec <- do.call(readr::cols_only,
+                  setNames(rep(list(readr::col_character()), length(keep)), keep))
+  out <- read_csv(tmp, col_types = spec, show_col_types = FALSE,
+                  name_repair = "unique", lazy = FALSE, num_threads = 1)
+  if (nrow(readr::problems(out)) > 0) {
+    warning("EPA CSV contains parsing problems; inspect source data before production use.")
+  }
+  attr(out, "wqp_parse_issues") <- nrow(readr::problems(out))
+  out
 }
 
 # ─────────────────────────────────────────────
@@ -343,30 +339,24 @@ download_stations <- function() {
 }
 
 # ─────────────────────────────────────────────
-# [4] HELPER: split the requested date range into calendar-year chunks
+# [4] HELPER: split the requested date range into calendar-quarter chunks
 # ─────────────────────────────────────────────
-# Turns one user-selected range into a list of ≤1-year pieces, one per
-# calendar year, so each API request stays small enough not to time out
-# (the whole reason the download is chunked — see [3a]). Example:
-# 2023-06-15 → 2025-02-01 becomes three chunks:
-#   2023-06-15 → 2023-12-31, 2024-01-01 → 2024-12-31, 2025-01-01 → 2025-02-01.
+# Use contiguous calendar quarters, clipped to the requested dates.
 build_chunks <- function(start_date, end_date) {
-  start    <- as.Date(start_date)
-  end      <- as.Date(end_date)
-  yr_start <- as.integer(format(start, "%Y"))   # first calendar year in range
-  yr_end   <- as.integer(format(end,   "%Y"))   # last calendar year in range
-  chunks   <- list()
-  for (yr in yr_start:yr_end) {
-    chunks[[length(chunks) + 1]] <- list(
-      # First chunk starts at the user's chosen start date; every later
-      # chunk starts Jan 1 of its year
-      start = if (yr == yr_start) start else as.Date(paste0(yr, "-01-01")),
-      # Last chunk ends at the user's chosen end date; every earlier
-      # chunk ends Dec 31 of its year
-      end   = if (yr == yr_end)   end   else as.Date(paste0(yr, "-12-31"))
-    )
+  start <- as.Date(start_date)
+  end <- as.Date(end_date)
+  chunks <- list()
+  cursor <- start
+  while (cursor <= end) {
+    month <- as.integer(format(cursor, "%m"))
+    quarter_start <- as.Date(sprintf("%s-%02d-01", format(cursor, "%Y"),
+                                     1 + 3 * ((month - 1) %/% 3)))
+    quarter_end <- seq(quarter_start, by = "3 months", length.out = 2)[2] - 1
+    chunk_end <- min(end, quarter_end)
+    chunks[[length(chunks) + 1L]] <- list(start = cursor, end = chunk_end)
+    cursor <- chunk_end + 1
   }
-  chunks   # list of {start, end} pairs consumed by the server loop in [7]
+  chunks
 }
 
 # ─────────────────────────────────────────────
@@ -386,25 +376,30 @@ SC_LON_MAX <- -78.0
 # COUNTY ASSIGNMENT
 options(tigris_use_cache = TRUE)
 
+# Load geometry once per R process, on first use.
+get_sc_counties <- local({
+  cached <- NULL
+  function() {
+    if (is.null(cached)) {
+      cached <<- tigris::counties(state = "SC", cb = FALSE, year = 2025) %>%
+        select(NAME, GEOID) %>% st_transform(4326)
+    }
+    cached
+  }
+})
+
 assign_counties <- function(df) {
   
-  df$County <- NA_character_
-  df$CountyFIPS <- NA_character_
+  df$County <- rep(NA_character_, nrow(df))
+  df$CountyFIPS <- rep(NA_character_, nrow(df))
   
   # Ensure coordinate fields exist
   coords <- c("LongitudeMeasure", "LatitudeMeasure")
   
   if (!all(coords %in% names(df))) return(df)
   
-  # Download official SC county boundaries
-  counties <- tigris::counties(
-    state = "SC",
-    cb = FALSE,
-    year = 2025
-  ) %>%
-    select(NAME, GEOID) %>%
-    st_transform(4326)
-  
+  counties <- get_sc_counties()
+
   # Identify unique valid coordinate pairs
   sites <- df %>%
     select(all_of(coords)) %>%
@@ -726,9 +721,8 @@ ui <- fluidPage(
                   min = as.Date("1900-01-01"), max = Sys.Date(),
                   format = "mm/dd/yyyy"),
         p(class = "info-note",
-          "💡 Data downloads one year at a time to avoid timeouts. ",
-          "A 25-year pull (2000–present) runs 26 chunks and may take 20–40 minutes. ",
-          "Each year completes independently.")
+          "💡 Data downloads and cleans in quarterly chunks to reduce memory use. ",
+          "Long date ranges may take substantial time; use smaller ranges for historical exports.")
       ),
       # Card 2: the one-button pipeline trigger, plus the live status box
       # and progress bar that the JS handlers above keep updated during runs
@@ -751,7 +745,7 @@ ui <- fluidPage(
         div(class = "section-label", "📤 Export"),
         uiOutput("export_ui"),
         p(class = "info-note",
-          "Output includes 17 columns: org name, date/time, depth, site ID, ",
+          "Output includes 23 columns: WMP fields, county and county FIPS, ",
           "lat/lon, collection method, category, characteristic, result value/unit, ",
           "comments, and analytical method.")
       ),
@@ -893,7 +887,7 @@ server <- function(input, output, session) {
       downloadButton("download_csv", "🌊 Download Cleaned CSV",
                      class = "btn btn-download-primary", style = "margin-bottom:6px;"),
       p(class = "info-note", style = "margin-top:0; margin-bottom:14px;",
-        "The complete cleaned table: 17 WMP data columns plus three QC columns ",
+        "The complete cleaned table: 17 WMP data columns, two county fields and four QC columns ",
         "(FalseLatitude, FalseLongitude, and the coordinate flags). Corrected ",
         "coordinates are already applied. Includes every record retrieved, ",
         "including any still flagged as unresolved below."),
@@ -909,7 +903,7 @@ server <- function(input, output, session) {
                        class = "btn btn-success btn-export",
                        style = "width:100%; margin-bottom:6px;"),
         p(class = "info-note", style = "margin-top:0; margin-bottom:14px;",
-          "The same 17-column table with the unresolved-coordinate records ",
+          "The same cleaned table with the unresolved-coordinate records ",
           "removed, so every point maps to a verified South Carolina location. ",
           "Use this for analysis, mapping, and workshops.")
       ),
@@ -1026,8 +1020,8 @@ server <- function(input, output, session) {
   })
 
   # ── Main pipeline (runs when "Download & Clean Data" is clicked) ────
-  # Sequence: validate dates → download stations once → download each
-  # annual chunk → combine → clean → publish to cleaned_data(), which
+  # Sequence: validate dates → download stations once → download and clean each
+  # quarterly chunk → combine → publish to cleaned_data(), which
   # cascades to every output above. Wrapped in tryCatch so any failure
   # surfaces in the status box instead of crashing the session.
   observeEvent(input$go_btn, {
@@ -1052,8 +1046,9 @@ server <- function(input, output, session) {
 
     chunks      <- build_chunks(input$start_date, input$end_date)  # annual pieces (see [4])
     n_chunks    <- length(chunks)   # for "chunk i of n" progress messages
-    all_raw     <- list()           # accumulates each year's raw data frame
+    all_clean   <- list()           # accumulates cleaned chunks only
     n_raw_total <- 0                # running raw row count for status updates
+    n_parse_issues <- 0L
 
     withProgress(message = "Downloading...", value = 0, {
       tryCatch({
@@ -1065,29 +1060,34 @@ server <- function(input, output, session) {
         prog_val(8)
         incProgress(0.06, detail = "Stations ready.")
 
-        # Step 2: Annual chunks — the loop that makes big pulls possible.
-        # Each year downloads independently; one failed year is skipped
-        # with a warning rather than aborting the whole run.
+        # Step 2: Quarterly chunks — the loop that makes big pulls possible.
+        # Each chunk downloads independently; errors abort rather than silently
+        # exporting an incomplete date range.
         for (i in seq_along(chunks)) {
           chunk     <- chunks[[i]]
-          yr_label  <- format(chunk$start, "%Y")   # e.g. "2023", for messages
+          yr_label  <- paste(format(chunk$start), "to", format(chunk$end))
           # Progress math: stations took us to 8%; the chunk loop spans
           # 8%→90%, split evenly across the years
           chunk_pct <- round(8 + (i - 1) / n_chunks * 82)
 
           update_status(paste0("📥 Downloading ", yr_label,
                                " data... (chunk ", i, " of ", n_chunks, ")"))
-          incProgress(1 / n_chunks * 0.75, detail = paste("Year:", yr_label))
+          incProgress(1 / n_chunks * 0.75, detail = paste("Dates:", yr_label))
           prog_val(chunk_pct)
 
           chunk_df <- tryCatch(
             download_wqp_chunk(chunk$start, chunk$end),
-            error = function(e) { warning(paste(yr_label, "failed:", conditionMessage(e))); NULL }
+            error = function(e) stop(paste(yr_label, "failed:", conditionMessage(e)))
           )
 
           if (!is.null(chunk_df) && nrow(chunk_df) > 0) {
-            all_raw[[i]]  <- chunk_df
-            n_raw_total   <- n_raw_total + nrow(chunk_df)
+            n_raw_total <- n_raw_total + nrow(chunk_df)
+            n_parse_issues <- n_parse_issues + attr(chunk_df, "wqp_parse_issues")
+            
+            # Clean each year immediately after downloading
+            all_clean[[i]] <- clean_wqp_data(
+              chunk_df, stations_raw
+            )
             update_status(paste0("✔ ", yr_label, " — ",
                                  format(nrow(chunk_df), big.mark=","), " rows | Total: ",
                                  format(n_raw_total, big.mark=","),
@@ -1095,35 +1095,40 @@ server <- function(input, output, session) {
           } else {
             update_status(paste0("⚠ ", yr_label, ": no data returned, skipping."))
           }
+          # Release raw data before downloading the next year
+          rm(chunk_df)
+          gc()
         }
 
-        # Step 3: Combine — stack all annual data frames into one.
-        # This is why every chunk was read all-character in [3a]:
-        # bind_rows would fail if the same column had different types
-        # in different years.
-        update_status("🔗 Combining all chunks...")
+        # Step 3: Combine already-cleaned chunks
+        update_status("Combining cleaned datasets...")
         prog_val(90)
-        incProgress(0.05, detail = "Combining...")
-        non_null <- Filter(Negate(is.null), all_raw)
-        if (length(non_null) == 0) stop("No data returned for any year in the selected range.")
-        results_combined <- bind_rows(non_null)
-
-        # Step 4: Clean — the full trim/join/categorize/QC pipeline (see [5])
-        update_status(paste0("🧹 Cleaning ", format(nrow(results_combined), big.mark=","), " rows..."))
-        prog_val(93)
-        incProgress(0.04, detail = "Cleaning...")
-        clean <- clean_wqp_data(results_combined, stations_raw)
+        incProgress(0.09, detail = "Combining...")
+        
+        non_null <- Filter(Negate(is.null), all_clean)
+        
+        if (length(non_null) == 0) {
+          stop("No data returned for the selected range.")
+        }
+        
+        clean <- bind_rows(non_null)
+        
+        # Release intermediate data
+        rm(all_clean, non_null)
+        gc()
 
         # Done — publishing to cleaned_data() triggers the summary boxes,
         # QC warning, export buttons, and preview table all at once
         cleaned_data(clean)
         prog_val(100)
         incProgress(0.01, detail = "Done!")
-        n_removed <- nrow(results_combined) - nrow(clean)
+        n_removed <- n_raw_total - nrow(clean)
         update_status(paste0(
           "✅ Done! ", format(nrow(clean), big.mark=","),
           " cleaned records from ", n_chunks, " chunk(s). (",
-          format(n_removed, big.mark=","), " non-parameter rows removed)"))
+          format(n_removed, big.mark=","), " non-parameter rows removed).",
+          if (n_parse_issues > 0) paste0(" WARNING: ", n_parse_issues,
+            " CSV parsing issues; review source before production use.") else ""))
 
       }, error = function(e) {
         # Any error anywhere in the pipeline lands here: show it in the

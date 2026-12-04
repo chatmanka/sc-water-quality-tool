@@ -56,7 +56,8 @@ library(readr)   # fast CSV parsing (read_csv) and writing (write_csv)
 library(dplyr)   # data manipulation verbs: mutate, filter, left_join, bind_rows
 library(bslib)   # Bootstrap theming for Shiny (the "flatly" look and colors)
 library(DT)      # interactive HTML data table used for the 200-row preview
-
+library(sf)
+library(tigris)
 # ─────────────────────────────────────────────
 # [1] LOOKUP TABLE: CharacteristicName → Category
 # ─────────────────────────────────────────────
@@ -382,6 +383,66 @@ SC_LAT_MAX <- 35.5
 SC_LON_MIN <- -84.0
 SC_LON_MAX <- -78.0
 
+# COUNTY ASSIGNMENT
+options(tigris_use_cache = TRUE)
+
+assign_counties <- function(df) {
+  
+  df$County <- NA_character_
+  df$CountyFIPS <- NA_character_
+  
+  # Ensure coordinate fields exist
+  coords <- c("LongitudeMeasure", "LatitudeMeasure")
+  
+  if (!all(coords %in% names(df))) return(df)
+  
+  # Download official SC county boundaries
+  counties <- tigris::counties(
+    state = "SC",
+    cb = FALSE,
+    year = 2025
+  ) %>%
+    select(NAME, GEOID) %>%
+    st_transform(4326)
+  
+  # Identify unique valid coordinate pairs
+  sites <- df %>%
+    select(all_of(coords)) %>%
+    filter(
+      is.finite(LongitudeMeasure),
+      is.finite(LatitudeMeasure),
+      between(LongitudeMeasure, -84, -78),
+      between(LatitudeMeasure, 31.5, 35.5)
+    ) %>%
+    distinct()
+  
+  if (nrow(sites) == 0) return(df)
+  
+  # Convert coordinates into spatial points
+  points <- st_as_sf(
+    sites,
+    coords = coords,
+    crs = 4326,
+    remove = FALSE
+  )
+  
+  # Identify intersecting counties
+  matches <- st_intersects(points, counties)
+  
+  # Assign only unambiguous county matches
+  idx <- vapply(matches, function(x) {
+    if (length(x) == 1) x[1] else NA_integer_
+  }, integer(1))
+  
+  sites$County <- counties$NAME[idx]
+  sites$CountyFIPS <- counties$GEOID[idx]
+  
+  # Attach county information to all observations
+  df %>%
+    select(-County, -CountyFIPS) %>%
+    left_join(sites, by = coords)
+}
+
 # ─────────────────────────────────────────────
 # [5] HELPER: clean and trim the raw data
 # ─────────────────────────────────────────────
@@ -526,7 +587,9 @@ clean_wqp_data <- function(results_df, stations_df) {
         )
       )
   }
-
+  # --- (g) Assign counties using corrected coordinates ---
+  clean <- assign_counties(clean)
+  
   # --- Final column order ---
   # The 17 WMP data columns in display order, with the two preserved-value
   # columns placed next to the coordinates they relate to, and the QC flag
@@ -537,6 +600,7 @@ clean_wqp_data <- function(results_df, stations_df) {
     "ActivityDepthHeightMeasure_Value", "ActivityDepthHeightMeasure_Unit",
     "ProjectName", "MonitoringLocationIdentifier",
     "LatitudeMeasure", "LongitudeMeasure",
+    "County", "CountyFIPS",
     "FalseLatitude", "FalseLongitude",
     "SampleCollectionMethod", "Category", "CharacteristicName",
     "ResultSampleFractionText", "ResultMeasureValue", "ResultMeasureUnit",
